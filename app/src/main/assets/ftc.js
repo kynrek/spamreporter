@@ -9,13 +9,17 @@ try {
     await until(() => document.body.innerText.includes('common problems'), 20000);
     const find = txt => { const els = [...document.querySelectorAll('label, [role=radio], .radio, li, div')]
       .filter(e => e.offsetParent !== null && e.innerText && e.innerText.trim().split('\n')[0].trim() === txt); return els[els.length - 1] };
-    const ans = async txt => { const el = await until(() => find(txt), 4000); if (!el) throw 'NF ' + txt; await show(el); el.click(); await sl(150) };
-    const cont = async () => { const b = await until(() => [...document.querySelectorAll('button')].find(b => b.offsetParent !== null && /^Continue/.test(b.innerText.trim()) && !b.disabled), 4000);
-      if (!b) throw 'no continue'; b.click() };
-    await ans(P.ftcCat);
+    // the DNC hand-off first shows "Verifying DNC Data Transfer…"; on mobile data that can take a while, so wait it out
+    const busy = () => /Verifying DNC/i.test(document.body.innerText);
+    const settle = () => until(() => !busy(), 30000);
+    const ans = async (txt, where) => { await settle(); const el = await until(() => find(txt), 15000); if (!el) throw 'NF ' + txt + ' (' + where + ')'; await show(el); el.click(); await sl(150) };
+    const cont = async where => { await settle();
+      const b = await until(() => [...document.querySelectorAll('button')].find(b => b.offsetParent !== null && /^Continue/.test(b.innerText.trim()) && !b.disabled), 15000);
+      if (!b) throw 'no continue (' + where + (busy() ? ', still verifying DNC data' : '') + ')'; b.click() };
+    await ans(P.ftcCat, 'category');
     // a sub-question (e.g. "What type of health issue was it?") is a second assistant screen, shown after Continue
-    if (P.ftcSub) { await cont(); await until(() => !document.body.innerText.includes('common problems'), 6000); await ans(P.ftcSub) }
-    await cont(); return JSON.stringify({ ok: true, step: 'assistant' });
+    if (P.ftcSub) { await cont('after category'); await until(() => find(P.ftcSub), 15000); await ans(P.ftcSub, 'sub-question') }
+    await cont(P.ftcSub ? 'after sub-question' : 'after category'); return JSON.stringify({ ok: true, step: 'assistant' });
   }
   await until(() => document.getElementById('yes-or-no-money-no'), 20000);
   const setv = async (sel, v) => { const el = document.querySelector(sel); if (!el) throw 'missing ' + sel; await show(el);

@@ -220,6 +220,7 @@ class FilingActivity : AppCompatActivity() {
             FilingService.update(this@FilingActivity, t, done, queue.size) }
         overall()
         val failures = mutableListOf<String>()
+        val failedJobs = mutableListOf<Jobs.Pending>()
         coroutineScope { for (lane in lanes) launch {
             while (isActive) {
                 if (lane.idx > 0 && singleLane) { lane.label("stopped — $whySingle, so lane 1 files the rest one at a time"); break }
@@ -230,28 +231,12 @@ class FilingActivity : AppCompatActivity() {
                 lane.label("${agency}: ${c.dashed} · ${i + 1} of ${queue.size} · ${c.category.name.lowercase()}")
                 if (lanes.size == 1 && stack == null) log("${agency}: ${c.dashed}", "${i + 1} of ${queue.size} · ${c.category.name.lowercase()}")
                 lane.begin()
-                // a report that has started is finished and recorded even if Stop is tapped — Stop takes effect between reports,
-                // so a submission is never left unrecorded (which could otherwise lead to filing it twice)
-                val r = withContext(NonCancellable) {
-                    Interrupted.inFlight(this@FilingActivity, "${agency}: ${c.dashed}", true)
-                    var r = try { if (agency == Agency.FCC) lane.fileFcc(Jobs.payload(c, p)) else lane.fileFtc(Jobs.payload(c, p)) } catch (t: Throwable) { "error:" + t.message }
-                    // safety net: if the form refused it (still on the form, nothing submitted), retry once with shortened texts
-                    if (agency == Agency.FCC && r.startsWith("error:not submitted") && r.contains("/requests/new")) {
-                        lane.label("FCC: ${c.dashed} · form didn't accept it — retrying with shortened message text")
-                        r = try { lane.fileFcc(Jobs.payload(c, p, compact = true)) } catch (t: Throwable) { "error:" + t.message }
-                    }
-                    store.upsertFiling(Filing(c.dashed, agency,
-                        when { !r.startsWith("ok:") -> "failed"; r.length > 3 -> "confirmed"; else -> "submitted" },
-                        r.removePrefix("ok:").takeIf { r.startsWith("ok:") && it.isNotEmpty() }, System.currentTimeMillis(), r,
-                        events = c.msgs.map { it.key() }, coversUntil = c.msgs.maxOf { it.ts }, texts = c.msgs.map { it.ts to it.body }))
-                    Interrupted.inFlight(this@FilingActivity, "${agency}: ${c.dashed}", false)
-                    r
-                }
+                val r = attempt(lane, c, agency, p)
                 done++
-                if (BuildConfig.DEBUG) android.util.Log.i("SpamReporter", "filing $agency ${c.dashed}: ${r.take(200)}")
                 val why = r.removePrefix("error:").take(100)
                 if (r.startsWith("ok:")) { failedInARow = 0; filed++
-                    SpamReply.autoSend(this@FilingActivity, c.dashed) } else { failedInARow++; failures += "$agency ${c.dashed}: $why" }
+                    SpamReply.autoSend(this@FilingActivity, c.dashed) } else { failedInARow++; failures += "$agency ${c.dashed}: $why"
+                    if (!r.contains("rate limited")) failedJobs += queue[i] }
                 lane.end(r.startsWith("ok:"))
                 // Only a real FCC rate limit, or several failures in a row (site trouble), drops to one lane. A single form
                 // error or timeout doesn't slow the other lanes; that report is just retried next run.
@@ -264,9 +249,49 @@ class FilingActivity : AppCompatActivity() {
                 lane.label("${agency}: ${c.dashed} · " + if (r.startsWith("ok:")) "filed ${r.removePrefix("ok:")}" else "failed: $why")
             }
         } }
+        // one more try for reports that failed for a reason other than the FCC's hourly limit: most failures are a slow
+        // page or a network hiccup (e.g. on mobile data), which a second attempt a little later usually gets through
+        if (failedJobs.isNotEmpty() && currentCoroutineContext().isActive) {
+            log("Trying again: ${failedJobs.size} that didn't go through", "in 20 seconds, one at a time")
+            delay(20_000)
+            for ((c, agency) in failedJobs) {
+                if (!currentCoroutineContext().isActive) break
+                if (c.msgs.all { store.reported(it, agency) }) continue
+                log("Trying again: ${agency}: ${c.dashed}", ""); lanes[0].begin()
+                val r = attempt(lanes[0], c, agency, p, retry = true)
+                lanes[0].end(r.startsWith("ok:"))
+                if (r.startsWith("ok:")) { filed++; failures.removeAll { it.startsWith("$agency ${c.dashed}:") }
+                    SpamReply.autoSend(this@FilingActivity, c.dashed) }
+                else failures.replaceAll { if (it.startsWith("$agency ${c.dashed}:")) "$agency ${c.dashed}: ${r.removePrefix("error:").take(100)} (tried twice)" else it }
+            }
+        }
         runOnUiThread { progress.setProgressCompat(progress.max, true) }
+        FilingLog.add(this, "run done: $filed filed, ${failures.size} failed")
         if (failures.isEmpty()) log("All done", "Export the report from the home screen. FCC ticket numbers fill in as the confirmation emails arrive.")
         else log("Done — ${failures.size} didn't go through (they'll be retried next time)", failures.joinToString("\n"))
+    }
+
+    /**
+     * File one report and record the result. A report that has started is finished and recorded even if Stop is tapped —
+     * Stop takes effect between reports, so a submission is never left unrecorded (which could otherwise lead to filing it twice).
+     */
+    private suspend fun attempt(lane: Lane, c: SenderCase, agency: Agency, p: Profile, retry: Boolean = false): String = withContext(NonCancellable) {
+        Interrupted.inFlight(this@FilingActivity, "${agency}: ${c.dashed}", true)
+        var r = try { if (agency == Agency.FCC) lane.fileFcc(Jobs.payload(c, p)) else lane.fileFtc(Jobs.payload(c, p)) } catch (t: Throwable) { "error:" + t.message }
+        // safety net: if the form refused it (still on the form, nothing submitted), retry once with shortened texts
+        if (agency == Agency.FCC && r.startsWith("error:not submitted") && r.contains("/requests/new")) {
+            FilingLog.add(this@FilingActivity, "FCC ${c.dashed}: $r — retrying with shortened text")
+            lane.label("FCC: ${c.dashed} · form didn't accept it — retrying with shortened message text")
+            r = try { lane.fileFcc(Jobs.payload(c, p, compact = true)) } catch (t: Throwable) { "error:" + t.message }
+        }
+        store.upsertFiling(Filing(c.dashed, agency,
+            when { !r.startsWith("ok:") -> "failed"; r.length > 3 -> "confirmed"; else -> "submitted" },
+            r.removePrefix("ok:").takeIf { r.startsWith("ok:") && it.isNotEmpty() }, System.currentTimeMillis(), r,
+            events = c.msgs.map { it.key() }, coversUntil = c.msgs.maxOf { it.ts }, texts = c.msgs.map { it.ts to it.body }))
+        Interrupted.inFlight(this@FilingActivity, "${agency}: ${c.dashed}", false)
+        FilingLog.add(this@FilingActivity, "$agency ${c.dashed}${if (retry) " (retry)" else ""}: ${r.take(400)}")
+        if (BuildConfig.DEBUG) android.util.Log.i("SpamReporter", "filing $agency ${c.dashed}: ${r.take(200)}")
+        r
     }
 
     // ---------- FCC pacing (shared by all lanes)
@@ -403,7 +428,10 @@ class FilingActivity : AppCompatActivity() {
                     // say what the page shows: a Cloudflare check, the form's own error messages, or just where it is
                     val why = evalSync("(()=>{const t=document.body.innerText;if(/verify you are human|Checking your browser|cf-turnstile/i.test(t+document.body.innerHTML))return 'Cloudflare check';if(/Characters remaining: -\\d/.test(t))return 'text too long for the form';" +
                         "const e=[...document.querySelectorAll('[role=alert],.notification-error,[data-garden-id=\"forms.input_message\"]')].map(x=>x.innerText.trim()).filter(Boolean);" +
-                        "return e.slice(0,3).join('; ')})()").trim('"')
+                        "if(e.length)return e.slice(0,3).join('; ');" +
+                        // nothing visible: say which fields the browser thinks are invalid, and whether the page was even in front
+                        "const f=(document.querySelector('[name=\\\"request[description]\\\"]')||{}).form;const bad=f?[...f.elements].filter(x=>x.willValidate&&!x.checkValidity()).map(x=>x.name||x.id).slice(0,4):['no form'];" +
+                        "return (bad.length?'invalid: '+bad.join(','):'no error shown')+(document.visibilityState!='visible'?' · page hidden':'')})()").trim('"')
                     "error:not submitted" + (if (why.isNotBlank() && why != "null") " — $why" else "") + " ($url)"
                 }
             }
