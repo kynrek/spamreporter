@@ -1,5 +1,6 @@
 // Fills the FCC "Phone Complaint" (Unwanted Calls/Texts) form. Input: window.__P (job + profile).
-// Returns JSON with field checks and the Submit button's rect; the app then taps it with a real touch
+// Returns JSON with field checks and the Submit button's rect. The app then posts the form from inside the page
+// (fcc_submit.js); only if that request never reaches the FCC does it tap Submit with a real touch
 // (the FCC site ignores synthetic JS clicks).
 (async () => {
 const P = window.__P, U = P.profile;
@@ -75,8 +76,14 @@ try {
   const empty = combos().filter(c => (c.innerText || '').trim().startsWith('-')).map(c => lab(c).slice(0, 40));
   const form = document.querySelector('[name="request[description]"]').form;   // the request form, not the page's search form
   const b = form.querySelector('button[type=submit],input[type=submit]'); b.scrollIntoView({ block: 'center' }); if (P.watch) { b.style.outline = '4px solid #d7263d'; await sl(1200) } else await Promise.race([new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))), sl(150)]);  // layout settled after scroll (no frames come while the screen is off, so don't wait for them forever)
+  // scrollIntoView doesn't always take effect in a background lane (seen Dec 2026: page stuck at scrollY≈3800 with Submit at y≈3590,
+  // so the tap hit empty page). Scroll explicitly until the button is really inside the viewport.
+  const inView = () => { const q = b.getBoundingClientRect(); return q.height > 0 && q.top >= 0 && q.bottom <= innerHeight };
+  for (let i = 0; i < 30 && !inView(); i++) {
+    const q = b.getBoundingClientRect(); const top = Math.max(0, scrollY + q.top - innerHeight / 2 + q.height / 2);
+    window.scrollTo(0, top); document.scrollingElement.scrollTop = top; await sl(100) }
   const r = b.getBoundingClientRect();
   const ok = !!inp('Date of Your Issue').value && document.querySelector('[name="request[description]"]').value.length > 20 && att.checked && empty.length == 0;
-  return JSON.stringify({ ok, empty, x: r.left + r.width / 2, y: r.top + r.height / 2, dpr: window.devicePixelRatio });
+  return JSON.stringify({ ok, empty, inView: inView(), x: r.left + r.width / 2, y: r.top + r.height / 2, dpr: window.devicePixelRatio });
 } catch (e) { return JSON.stringify({ ok: false, error: String(e) }) }
 })().then(r => AndroidBridge.result(r));

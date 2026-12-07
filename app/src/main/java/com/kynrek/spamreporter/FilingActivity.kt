@@ -42,7 +42,7 @@ import java.util.*
  * Files queued reports in up to [parallel] WebViews side by side ("lanes"), each visible so the user can watch.
  * Lanes share one queue. Submit taps and FTC key entry are serialized (one lane at a time, at least
  * MIN_SUBMIT_GAP_MS apart), and a refused or rate-limited submission drops filing back to a single lane.
- * FCC: fill via fcc.js, then a real touch on Submit (the site ignores synthetic clicks); ticket number
+ * FCC: fill via fcc.js, then post the form from inside the page (fcc_submit.js; a real touch on Submit is the fallback); ticket number
  * arrives by email and is attached by CaptureNotificationListener. FCC limits anonymous complaints per
  * hour, so FCC jobs are paced (FCC_PER_HOUR) and the queue pauses when the limit message appears.
  * FTC: assistant step, main form via ftc.js, sender number typed with real key events (masked field),
@@ -50,7 +50,13 @@ import java.util.*
  */
 class FilingActivity : AppCompatActivity() {
     companion object { const val FCC_PER_HOUR = 8; const val SIGNED_IN_GAP_MS = 3_000L; const val MIN_SUBMIT_GAP_MS = 1_000L
-        const val FCC_URL = "https://consumercomplaints.fcc.gov/hc/en-us/requests/new?ticket_form_id=39744" }
+        const val FCC_URL = "https://consumercomplaints.fcc.gov/hc/en-us/requests/new?ticket_form_id=39744"
+        /** Scrolls the FCC form's Submit button to the middle of the viewport (synchronously) and returns its centre "x,y" in CSS px. */
+        const val SUBMIT_XY_JS = "(()=>{const d=document.querySelector('[name=\"request[description]\"]');if(!d)return '';" +
+            "const b=d.form.querySelector('button[type=submit],input[type=submit]');if(!b)return '';" +
+            "for(let i=0;i<5;i++){const q=b.getBoundingClientRect();if(q.height>0&&q.top>=0&&q.bottom<=innerHeight)break;" +
+            "const t=Math.max(0,scrollY+q.top-innerHeight/2+q.height/2);window.scrollTo(0,t);document.scrollingElement.scrollTop=t}" +
+            "const r=b.getBoundingClientRect();return (r.left+r.width/2)+','+(r.top+r.height/2)})()" }
 
     private lateinit var status: TextView
     private lateinit var sub: TextView
@@ -406,10 +412,37 @@ class FilingActivity : AppCompatActivity() {
             if (signedIn && lanes.size == 1) fccTimes().maxOrNull()?.let { val w = it + SIGNED_IN_GAP_MS - System.currentTimeMillis()
                 if (w > 0) { log("FCC: ${payload.optString("sender")}", "Form filled · submitting in ${w / 1000 + 1}s (pacing)"); delay(w) } }
             val dpr = r.optDouble("dpr", resources.displayMetrics.density.toDouble())
+            // Direct submit: post the filled form from inside the page (fcc_submit.js) and read the FCC's answer, with no
+            // scrolling or tap. Falls back to the real tap below only when the request never reached the FCC.
+            val direct = submitTurn {
+                if (!signedIn && fccTimes().count { it > System.currentTimeMillis() - 3_600_000 } >= FCC_PER_HOUR) return@submitTurn "limit"
+                val s = runCatching { runScript("fcc_submit.js", payload) }.getOrElse { JSONObject().put("sent", false).put("error", it.toString()) }
+                if (!s.optBoolean("sent")) {
+                    val e = s.optString("error")
+                    return@submitTurn if (e.startsWith("fetch failed") || e.contains("Timeout")) "tap" else "error:not submitted — $e"
+                }
+                val url = s.optString("url"); val ticket = s.optString("ticket").takeIf { it.isNotBlank() && it != "null" }
+                when {
+                    ticket != null || url.contains("return_to") -> { saveFccTimes((fccTimes() + System.currentTimeMillis()).takeLast(50)); "ok:" + (ticket ?: "") }
+                    s.optBoolean("limited") -> { saveFccTimes(List(FCC_PER_HOUR) { System.currentTimeMillis() }); "error:rate limited (will retry next run)" }
+                    s.optBoolean("cloudflare") || s.optInt("status") == 403 -> "tap"   // blocked before the form was read: nothing filed, use the browser's own submit
+                    else -> {
+                        if (FccAccount.isSignInPage(url)) FccAccount.markSignedOut(this@FilingActivity)
+                        val errs = s.optJSONArray("errors")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
+                        "error:not submitted — " + (errs.joinToString("; ").ifBlank { "FCC answered ${s.optInt("status")}, no ticket" }) + " ($url)"
+                    }
+                }
+            }
+            if (direct == "limit") return fileFcc(payload)   // another lane used the last anonymous slot: wait and refill
+            if (direct != "tap") return direct
+            FilingLog.add(this@FilingActivity, "FCC ${payload.optString("sender")}: direct submit didn't reach the FCC; tapping Submit instead")
             submitTurn {
                 if (!signedIn && fccTimes().count { it > System.currentTimeMillis() - 3_600_000 } >= FCC_PER_HOUR) return@submitTurn "limit"
                 while (commits.tryReceive().isSuccess) {}; while (pages.tryReceive().isSuccess) {}
-                tap((r.getDouble("x") * dpr).toFloat(), (r.getDouble("y") * dpr).toFloat())
+                // measure Submit again right before the tap: the page may have scrolled while this lane waited its turn
+                val xy = evalSync(SUBMIT_XY_JS).trim('"').split(',').mapNotNull { it.toDoubleOrNull() }
+                val (x, y) = if (xy.size == 2) xy[0] to xy[1] else r.getDouble("x") to r.getDouble("y")
+                tap((x * dpr).toFloat(), (y * dpr).toFloat())
                 ""
             }.let { if (it == "limit") return fileFcc(payload) }   // another lane used the last anonymous slot: wait and refill
             // the ticket number is in the URL we land on, known at first paint
